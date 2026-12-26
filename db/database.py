@@ -36,8 +36,8 @@ _active_db_path: ContextVar[Path] = ContextVar("active_db_path", default=DEFAULT
 _active_receipts_dir: ContextVar[Path] = ContextVar("active_receipts_dir", default=DEFAULT_RECEIPTS_DIR)
 
 
-def _streamlit_profile_id() -> str | None:
-    """Return active_profile_id from Streamlit session_state when inside any Streamlit script/dialog."""
+def _streamlit_workspace() -> tuple[str, str] | None:
+    """Return (workspace_id, workspace_kind) from Streamlit session_state inside scripts/dialogs."""
     try:
         from streamlit.runtime.scriptrunner import get_script_run_ctx
 
@@ -45,40 +45,50 @@ def _streamlit_profile_id() -> str | None:
             return None
         import streamlit as st
 
-        pid = st.session_state.get("active_profile_id")
-        if isinstance(pid, str) and (pid == "default" or _SAFE_PROFILE_RE.match(pid)):
-            return pid
+        wid = st.session_state.get("active_workspace_id")
+        wkind = st.session_state.get("active_workspace_kind", "private")
+        if (
+            isinstance(wid, str)
+            and _SAFE_PROFILE_RE.match(wid)
+            and wkind in ("private", "demo", "legacy")
+        ):
+            return wid, wkind
     except Exception:
         return None
     return None
 
 
 def set_active_profile_context(profile_id: str, db_path: Path, receipts_dir: Path) -> None:
-    """Bind the active user profile's isolated DB and receipts directory to the current context."""
+    """Bind the active user workspace's isolated DB and receipts directory to the current context."""
     _active_profile_id.set(profile_id)
     _active_db_path.set(db_path)
     _active_receipts_dir.set(receipts_dir)
 
 
 def get_active_profile_id() -> str:
-    return _streamlit_profile_id() or _active_profile_id.get()
+    ws = _streamlit_workspace()
+    return ws[0] if ws is not None else _active_profile_id.get()
 
 
 def get_active_db_path() -> Path:
-    pid = _streamlit_profile_id()
-    if pid is not None:
-        if pid == "default":
+    ws = _streamlit_workspace()
+    if ws is not None:
+        wid, wkind = ws
+        if wkind == "legacy":
             return DEFAULT_DB_PATH
-        return DEFAULT_DATA_DIR / "profiles" / pid / "money_tracker.db"
+        folder = "demos" if wkind == "demo" else "workspaces"
+        return DEFAULT_DATA_DIR / folder / wid / "money_tracker.db"
     return _active_db_path.get()
 
 
 def get_active_receipts_dir() -> Path:
-    pid = _streamlit_profile_id()
-    if pid is not None:
-        if pid == "default":
+    ws = _streamlit_workspace()
+    if ws is not None:
+        wid, wkind = ws
+        if wkind == "legacy":
             return DEFAULT_RECEIPTS_DIR
-        return DEFAULT_DATA_DIR / "profiles" / pid / "receipts"
+        folder = "demos" if wkind == "demo" else "workspaces"
+        return DEFAULT_DATA_DIR / folder / wid / "receipts"
     return _active_receipts_dir.get()
 
 
