@@ -5,11 +5,28 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import tempfile
 from contextvars import ContextVar
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
+
+
+def _resolve_writable_data_dir() -> Path:
+    """Use PROJECT_ROOT/data locally, falling back to /tmp if the app mount is read-only."""
+    preferred = PROJECT_ROOT / "data"
+    try:
+        preferred.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=preferred, prefix=".probe_", delete=True):
+            pass
+        return preferred
+    except OSError:
+        fallback = Path(tempfile.gettempdir()) / "money_tracker_data"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+DEFAULT_DATA_DIR = _resolve_writable_data_dir()
 DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "money_tracker.db"
 DEFAULT_RECEIPTS_DIR = DEFAULT_DATA_DIR / "receipts"
 _SAFE_PROFILE_RE = re.compile(r"^[a-z0-9_-]{2,40}$")
@@ -92,13 +109,16 @@ def ensure_secure_file(path: Path) -> None:
 
 
 def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
-    """Open a SQLite connection with foreign keys and WAL mode enabled."""
+    """Open a SQLite connection with foreign keys and WAL mode (if supported) enabled."""
     resolved = resolve_db_path(db_path)
     ensure_secure_dir(resolved.parent)
     conn = sqlite3.connect(str(resolved), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA journal_mode = WAL;")
+    try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+    except sqlite3.OperationalError:
+        pass
     return conn
 
 

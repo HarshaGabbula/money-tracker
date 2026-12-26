@@ -27,7 +27,10 @@ def _profiles_conn(profiles_db_path: Path = DEFAULT_PROFILES_DB_PATH) -> sqlite3
     ensure_secure_dir(profiles_db_path.parent)
     conn = sqlite3.connect(str(profiles_db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL;")
+    try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+    except sqlite3.OperationalError:
+        pass
     return conn
 
 
