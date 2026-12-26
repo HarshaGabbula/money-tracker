@@ -1,4 +1,4 @@
-"""Money Tracker — Local-first personal finance tracker with isolated user profiles."""
+"""Money Tracker — Private, isolated personal finance workspaces."""
 
 from __future__ import annotations
 
@@ -9,17 +9,17 @@ import streamlit as st
 from config.defaults import APP_NAME
 from config.theme import inject_theme_css
 from db.database import init_db, set_active_profile_context
-from db.profiles import (
-    PROFILE_AVATARS,
-    create_profile,
-    get_profile_paths,
-    init_profiles_db,
-    list_profiles,
+from db.workspaces import (
+    authenticate_workspace,
+    create_ephemeral_demo_workspace,
+    get_workspace_by_id,
+    get_workspace_paths,
+    has_unclaimed_legacy_local_data,
+    init_workspaces_db,
+    register_workspace,
 )
-from db.repositories import get_setting, is_pin_enabled
 from services.analytics import get_latest_month_spending_badge
 from services.formatting import paise_to_inr
-from services.security import verify_passcode
 from views.categories_view import render_categories_page
 from views.import_view import render_import_and_ledger_page
 from views.receipts_view import render_receipts_page
@@ -45,101 +45,143 @@ _NAV_ITEMS: list[tuple[str, str, str]] = [
 
 
 @st.cache_data(show_spinner=False)
-def _cached_sidebar_spending(profile_id: str) -> dict:
+def _cached_sidebar_spending(workspace_id: str) -> dict:
     return get_latest_month_spending_badge()
 
 
-@st.dialog("👤 Create User Profile")
-def _open_create_profile_dialog() -> None:
-    st.caption("Each profile has its own private database, transactions, budgets, and summary.")
-    with st.form("create_profile_form"):
-        name_in = st.text_input("Profile Name *", placeholder="e.g. Riya, Family, Freelance", max_chars=40)
-        avatar_in = st.selectbox("Avatar", PROFILE_AVATARS, index=1)
-        pin_in = st.text_input("Optional PIN / Passcode (min 4 chars)", type="password")
-        pin_confirm = st.text_input("Confirm PIN (if set)", type="password")
-        submitted = st.form_submit_button("Create & Switch Profile", type="primary", use_container_width=True)
+def _sign_into_workspace(ws: dict) -> None:
+    st.session_state["active_workspace_id"] = ws["id"]
+    st.session_state["active_workspace_kind"] = ws["kind"]
+    st.session_state["active_workspace_name"] = ws["display_name"]
+    st.session_state["active_workspace_user"] = ws["username"]
+    st.session_state["active_page"] = "summary"
 
-    if submitted:
-        if pin_in and pin_in != pin_confirm:
-            st.error("PINs do not match.")
-            return
-        try:
-            created = create_profile(
-                display_name=name_in,
-                avatar=avatar_in,
-                passcode=pin_in.strip() or None,
+
+def sign_out_workspace() -> None:
+    for key in (
+        "active_workspace_id",
+        "active_workspace_kind",
+        "active_workspace_name",
+        "active_workspace_user",
+    ):
+        st.session_state.pop(key, None)
+
+
+def _render_private_auth_gate() -> None:
+    """Private landing screen — never exposes any other user's name or data."""
+    _, center, _ = st.columns([1, 2, 1])
+    with center:
+        st.markdown(
+            "<div class='mt-card' style='text-align:center;margin-bottom:18px;'>"
+            "<div style='width:52px;height:52px;margin:0 auto 10px auto;border-radius:16px;"
+            "background:linear-gradient(135deg,#5300B7,#006A61);display:flex;align-items:center;"
+            "justify-content:center;color:#FFF;font-size:1.5rem;box-shadow:0 6px 18px rgba(83,0,183,0.22);'>₹</div>"
+            f"<h1 style='margin:0 0 6px 0;font-size:1.9rem;'>{html.escape(APP_NAME)}</h1>"
+            "<p style='margin:0;color:#4A4455;font-size:0.94rem;'>"
+            "Private personal finance tracker • INR (₹) • DD/MM/YYYY<br>"
+            "<b>Your workspace is private.</b> Other visitors cannot see your profile or transactions."
+            "</p></div>",
+            unsafe_allow_html=True,
+        )
+
+        with st.container(border=True):
+            st.markdown("#### 🚀 Instant Private Demo")
+            st.caption(
+                "Try Money Tracker with 46 sample Indian UPI/bank transactions in a separate, "
+                "temporary sandbox created just for your browser session."
             )
-            st.session_state["active_profile_id"] = created["id"]
-            unlocked = set(st.session_state.get("unlocked_profiles", set()))
-            unlocked.add(created["id"])
-            st.session_state["unlocked_profiles"] = unlocked
-            st.cache_data.clear()
-            st.rerun()
-        except ValueError as exc:
-            st.error(str(exc))
-
-
-def _check_pin_gate(active_profile: dict, all_profiles: list[dict]) -> bool:
-    """Block access to the active profile when its PIN lock is enabled."""
-    pid = active_profile["id"]
-    if not is_pin_enabled():
-        return True
-    unlocked: set[str] = set(st.session_state.get("unlocked_profiles", set()))
-    if pid in unlocked:
-        return True
-
-    st.title(f"🔒 {active_profile['avatar']} {active_profile['display_name']}")
-    st.caption("This profile is locked. Enter its PIN/passcode to unlock, or switch to another profile.")
-
-    with st.form("pin_unlock_form"):
-        entered = st.text_input("PIN / Passcode", type="password")
-        if st.form_submit_button("Unlock Profile", type="primary"):
-            salt = get_setting("pin_salt") or ""
-            expected = get_setting("pin_hash") or ""
-            if verify_passcode(entered, salt, expected):
-                unlocked.add(pid)
-                st.session_state["unlocked_profiles"] = unlocked
+            if st.button("🚀 Try Instant Private Demo", type="primary", use_container_width=True, key="btn_start_demo"):
+                demo_ws = create_ephemeral_demo_workspace()
+                _sign_into_workspace(demo_ws)
                 st.rerun()
-            else:
-                st.error("Incorrect PIN / passcode.")
 
-    if len(all_profiles) > 1:
         st.write("")
-        other_profiles = [p for p in all_profiles if p["id"] != pid]
-        opts = {p["id"]: f"{p['avatar']} {p['display_name']}" for p in other_profiles}
-        target = st.selectbox("Or switch to another profile", options=list(opts.keys()), format_func=lambda k: opts[k])
-        if st.button("Switch Profile"):
-            st.session_state["active_profile_id"] = target
-            st.session_state["sidebar_profile_select"] = target
-            st.rerun()
 
-    return False
+        tab_signin, tab_signup = st.tabs(["🔐 Sign In", "✨ Create Private Account"])
+
+        with tab_signin:
+            with st.container(border=True):
+                st.caption("Sign in to your private workspace. No profile list is shown publicly.")
+                with st.form("private_signin_form"):
+                    user_in = st.text_input("Username", placeholder="e.g. harsha2026")
+                    pass_in = st.text_input("Passcode / Password", type="password")
+                    if st.form_submit_button("Sign In to My Workspace", type="primary", use_container_width=True):
+                        ws = authenticate_workspace(user_in, pass_in)
+                        if not ws:
+                            st.error("Invalid username or passcode.")
+                        else:
+                            _sign_into_workspace(ws)
+                            st.rerun()
+
+        with tab_signup:
+            with st.container(border=True):
+                st.caption("Create your own password-protected workspace with a separate private database.")
+                legacy_available = has_unclaimed_legacy_local_data()
+                with st.form("private_signup_form"):
+                    disp_in = st.text_input("Your Name", placeholder="e.g. Harsha")
+                    new_user_in = st.text_input("Choose a Username *", placeholder="letters, numbers, ., _, -")
+                    p1 = st.text_input("Choose a Passcode / Password * (min 6 chars)", type="password")
+                    p2 = st.text_input("Confirm Passcode / Password *", type="password")
+                    claim_legacy = (
+                        st.checkbox(
+                            "Protect & attach my existing local Money Tracker transactions to this account",
+                            value=True,
+                        )
+                        if legacy_available
+                        else False
+                    )
+                    if st.form_submit_button("Create Private Account", type="primary", use_container_width=True):
+                        if p1 != p2:
+                            st.error("Passcodes do not match.")
+                        else:
+                            try:
+                                ws = register_workspace(
+                                    username=new_user_in,
+                                    display_name=disp_in,
+                                    passcode=p1,
+                                    claim_legacy_local=claim_legacy,
+                                )
+                                _sign_into_workspace(ws)
+                                st.rerun()
+                            except ValueError as exc:
+                                st.error(str(exc))
+
+        st.markdown(
+            "<div class='mt-footer'>🔒 Private Session Isolation • On public cloud hosting, use sample data for demos; run locally on your own computer for permanent personal banking history.</div>",
+            unsafe_allow_html=True,
+        )
 
 
 def main() -> None:
-    init_profiles_db()
+    init_workspaces_db()
     inject_theme_css()
 
-    profiles = list_profiles()
-    profile_ids = [p["id"] for p in profiles]
+    wid = st.session_state.get("active_workspace_id")
+    wkind = st.session_state.get("active_workspace_kind", "private")
 
-    active_pid = st.session_state.get("active_profile_id", "default")
-    if active_pid not in profile_ids:
-        active_pid = profile_ids[0]
-        st.session_state["active_profile_id"] = active_pid
-
-    active_profile = next(p for p in profiles if p["id"] == active_pid)
-    db_path, receipts_dir = get_profile_paths(active_pid)
-    set_active_profile_context(active_pid, db_path, receipts_dir)
-    init_db(db_path)
-
-    if not _check_pin_gate(active_profile, profiles):
+    if not wid:
+        _render_private_auth_gate()
         return
 
-    if "active_page" not in st.session_state:
-        st.session_state["active_page"] = "summary"
+    # Verify the signed-in workspace still exists
+    if wkind in ("private", "legacy"):
+        ws_record = get_workspace_by_id(wid)
+        if not ws_record:
+            sign_out_workspace()
+            _render_private_auth_gate()
+            return
+        wkind = ws_record["kind"]
+        display_name = ws_record["display_name"]
+        username = ws_record["username"]
+    else:
+        display_name = st.session_state.get("active_workspace_name", "Private Demo Session")
+        username = "demo"
 
-    active_page = st.session_state["active_page"]
+    db_path, receipts_dir = get_workspace_paths(wid, kind=wkind)
+    set_active_profile_context(wid, db_path, receipts_dir)
+    init_db(db_path)
+
+    active_page = st.session_state.get("active_page", "summary")
 
     with st.sidebar:
         st.markdown(
@@ -155,28 +197,16 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-        # Profile Switcher & "+ New Profile"
-        prof_labels = {p["id"]: f"{p['avatar']} {p['display_name']}" for p in profiles}
-        if st.session_state.get("sidebar_profile_select") not in profile_ids:
-            st.session_state["sidebar_profile_select"] = active_pid
-        elif st.session_state.get("sidebar_profile_select") != active_pid:
-            st.session_state["sidebar_profile_select"] = active_pid
-
-        def _on_profile_change() -> None:
-            st.session_state["active_profile_id"] = st.session_state["sidebar_profile_select"]
-
-        st.selectbox(
-            "Active Profile",
-            options=profile_ids,
-            format_func=lambda k: prof_labels[k],
-            key="sidebar_profile_select",
-            on_change=_on_profile_change,
+        # Private identity badge (shows ONLY the current signed-in user)
+        badge_icon = "🚀" if wkind == "demo" else "🔒"
+        sub_line = "Temporary private demo" if wkind == "demo" else f"@{username} • Private"
+        st.markdown(
+            "<div class='mt-card' style='padding:10px 14px;margin-bottom:10px;'>"
+            f"<div style='font-weight:700;font-size:0.90rem;color:#1D1A24;'>{badge_icon} {html.escape(display_name)}</div>"
+            f"<div style='font-size:0.74rem;color:#4A4455;'>{html.escape(sub_line)}</div>"
+            "</div>",
+            unsafe_allow_html=True,
         )
-
-        if st.button("👤  New Profile", key="sidebar_new_profile_btn", use_container_width=True):
-            _open_create_profile_dialog()
-
-        st.write("")
 
         for key, icon, label in _NAV_ITEMS:
             is_active = active_page == key
@@ -190,24 +220,21 @@ def main() -> None:
                 st.rerun()
 
         st.write("")
-        badge = _cached_sidebar_spending(profile_id=active_pid)
+        spend_badge = _cached_sidebar_spending(workspace_id=wid)
         st.markdown(
-            "<div class='mt-card' style='padding:14px 16px;margin-top:12px;'>"
-            f"<div style='font-size:0.76rem;font-weight:600;color:#4A4455;'>{html.escape(active_profile['avatar'])} {html.escape(active_profile['display_name'])} • Spending</div>"
+            "<div class='mt-card' style='padding:14px 16px;margin-top:8px;'>"
+            "<div style='font-size:0.76rem;font-weight:600;color:#4A4455;'>This Month's Spending</div>"
             f"<div class='mt-num' style='font-family:Alata,sans-serif;font-size:1.45rem;color:#1D1A24;margin:4px 0;'>"
-            f"{html.escape(paise_to_inr(badge['spending_paise']))}</div>"
-            f"<div style='font-size:0.75rem;color:#4A4455;'>{html.escape(badge['month_label'])} • {badge['entry_count']} entries</div>"
+            f"{html.escape(paise_to_inr(spend_badge['spending_paise']))}</div>"
+            f"<div style='font-size:0.75rem;color:#4A4455;'>{html.escape(spend_badge['month_label'])} • {spend_badge['entry_count']} entries</div>"
             "</div>",
             unsafe_allow_html=True,
         )
 
-        if is_pin_enabled():
-            st.write("")
-            if st.button("🔒  Lock Profile Now", key="nav_lock_btn", use_container_width=True):
-                unlocked = set(st.session_state.get("unlocked_profiles", set()))
-                unlocked.discard(active_pid)
-                st.session_state["unlocked_profiles"] = unlocked
-                st.rerun()
+        st.write("")
+        if st.button("🚪  Sign Out / Switch", key="nav_signout_btn", use_container_width=True):
+            sign_out_workspace()
+            st.rerun()
 
     if active_page == "import":
         render_import_and_ledger_page()
@@ -223,7 +250,7 @@ def main() -> None:
         render_receipts_page()
 
     st.markdown(
-        f"<div class='mt-footer'>✨ Money Tracker • {html.escape(active_profile['avatar'])} {html.escape(active_profile['display_name'])} • 100% Local &amp; Private • INR (₹) • DD/MM/YYYY</div>",
+        f"<div class='mt-footer'>✨ Money Tracker • {badge_icon} {html.escape(display_name)} • Private Workspace • INR (₹) • DD/MM/YYYY</div>",
         unsafe_allow_html=True,
     )
 
