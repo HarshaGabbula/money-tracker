@@ -10,15 +10,9 @@ import streamlit as st
 
 from config.theme import render_styled_table_html
 from db.database import get_active_db_path, get_active_profile_id
-from db.profiles import (
-    PROFILE_AVATARS,
-    delete_profile,
-    get_profile,
-    rename_profile,
-)
+from db.workspaces import change_workspace_passcode, delete_workspace
 from db.repositories import (
     add_manual_cash_transaction,
-    clear_pin,
     delete_all_financial_data,
     delete_transaction,
     export_transactions_csv_bytes,
@@ -26,12 +20,9 @@ from db.repositories import (
     get_all_column_mappings,
     get_category_rules,
     get_import_batches,
-    get_setting,
     get_transactions,
     insert_import_batch_and_transactions,
-    is_pin_enabled,
     save_column_mapping,
-    save_pin,
     undo_import_batch,
 )
 from services.categorizer import categorize_prepared_rows, classify_transaction
@@ -50,7 +41,6 @@ from services.importer import (
     read_statement_file,
     suggest_columns,
 )
-from services.security import hash_passcode, verify_passcode
 
 
 @st.cache_data(show_spinner=False)
@@ -415,15 +405,17 @@ def _get_local_ip() -> str:
 
 
 def _render_security_and_backup() -> None:
-    st.subheader("Local PIN Lock, Backup Export & Multi-Device Access")
+    st.subheader("Private Account, Backup Export & Multi-Device Access")
+
+    active_wid = get_active_profile_id()
+    active_wkind = st.session_state.get("active_workspace_kind", "private")
 
     with st.container(border=True):
         st.markdown("#### 📱 Open on Phone, iPad, or Tablet (Same Wi-Fi)")
         local_ip = _get_local_ip()
         st.caption(
-            "By default, Money Tracker binds to `127.0.0.1` (this computer only) for safety. "
-            "To open it from your phone, iPad, or tablet on your **home Wi-Fi**, start it with `./run_lan.sh` "
-            "(and enable the App PIN Lock below first!):"
+            "When running locally, Money Tracker binds to `127.0.0.1` by default. "
+            "To open it from your phone, iPad, or tablet on your **home Wi-Fi**, start it with `./run_lan.sh`:"
         )
         st.code(
             f"./run_lan.sh\n# Then open on your phone/iPad: http://{local_ip}:8501",
@@ -432,104 +424,37 @@ def _render_security_and_backup() -> None:
 
     st.write("")
 
-    st.markdown("#### App PIN / Passcode Lock")
-    pin_active = is_pin_enabled()
-    if pin_active:
-        st.success("Local PIN lock is **enabled** (hashed with scrypt + random salt).")
-        with st.form("disable_or_change_pin"):
-            current_pin = st.text_input("Current PIN / Passcode", type="password")
-            new_pin = st.text_input("New PIN / Passcode (leave blank to disable)", type="password")
-            c1, c2 = st.columns(2)
-            with c1:
-                update_btn = st.form_submit_button("Update PIN", type="primary")
-            with c2:
-                disable_btn = st.form_submit_button("Disable PIN")
-
-        if update_btn or disable_btn:
-            salt = get_setting("pin_salt") or ""
-            expected = get_setting("pin_hash") or ""
-            if not verify_passcode(current_pin, salt, expected):
-                st.error("Current PIN is incorrect.")
-            elif disable_btn:
-                clear_pin()
-                unlocked = set(st.session_state.get("unlocked_profiles", set()))
-                unlocked.add(get_active_profile_id())
-                st.session_state["unlocked_profiles"] = unlocked
-                st.success("PIN lock disabled for this profile.")
-                st.rerun()
-            else:
-                try:
-                    new_salt, new_hash = hash_passcode(new_pin)
-                    save_pin(new_salt, new_hash)
-                    st.success("PIN updated.")
-                except ValueError as exc:
-                    st.error(str(exc))
+    if active_wkind == "demo":
+        st.info(
+            "You are in a **Temporary Private Demo Session**. Other visitors cannot see your demo session, "
+            "and you can sign out anytime to create your own password-protected private account."
+        )
     else:
-        st.info("Local PIN lock is currently **off** for this profile.")
-        with st.form("enable_pin_form"):
-            pin1 = st.text_input("Choose a PIN / Passcode (min 4 characters)", type="password")
-            pin2 = st.text_input("Confirm PIN / Passcode", type="password")
-            if st.form_submit_button("Enable PIN Lock", type="primary"):
-                if pin1 != pin2:
-                    st.error("PINs do not match.")
+        st.markdown("#### Change Account Passcode")
+        with st.form("change_ws_passcode_form"):
+            cur_pass = st.text_input("Current Passcode", type="password")
+            new_pass = st.text_input("New Passcode (min 6 characters)", type="password")
+            conf_pass = st.text_input("Confirm New Passcode", type="password")
+            if st.form_submit_button("Update Passcode", type="primary"):
+                if new_pass != conf_pass:
+                    st.error("New passcodes do not match.")
                 else:
                     try:
-                        salt_hex, hash_hex = hash_passcode(pin1)
-                        save_pin(salt_hex, hash_hex)
-                        unlocked = set(st.session_state.get("unlocked_profiles", set()))
-                        unlocked.add(get_active_profile_id())
-                        st.session_state["unlocked_profiles"] = unlocked
-                        st.success("PIN lock enabled for this profile!")
-                        st.rerun()
+                        change_workspace_passcode(active_wid, cur_pass, new_pass)
+                        st.success("Passcode updated!")
                     except ValueError as exc:
                         st.error(str(exc))
 
     st.divider()
 
-    active_pid = get_active_profile_id()
-    active_prof = get_profile(active_pid)
-    if active_prof:
-        st.markdown("#### Profile Settings")
-        with st.form("rename_profile_form"):
-            pc1, pc2 = st.columns([2, 1])
-            with pc1:
-                new_pname = st.text_input("Profile Name", value=active_prof["display_name"], max_chars=40)
-            with pc2:
-                av_idx = PROFILE_AVATARS.index(active_prof["avatar"]) if active_prof["avatar"] in PROFILE_AVATARS else 0
-                new_pavatar = st.selectbox("Avatar", PROFILE_AVATARS, index=av_idx)
-            if st.form_submit_button("Update Profile"):
-                try:
-                    rename_profile(active_pid, new_pname, new_pavatar)
-                    _clear_data_cache()
-                    st.success("Profile updated!")
-                    st.rerun()
-                except ValueError as exc:
-                    st.error(str(exc))
-
-        if active_pid != "default":
-            with st.expander(f"Delete Profile '{active_prof['display_name']}'"):
-                st.warning("This permanently deletes this profile and all of its private transactions and receipts.")
-                del_prof_confirm = st.text_input("Type DELETE to delete this profile", key="del_prof_confirm")
-                if st.button("Delete This Profile", key="delete_profile_btn"):
-                    if del_prof_confirm.strip() != "DELETE":
-                        st.error("Please type DELETE in all caps to confirm.")
-                    else:
-                        delete_profile(active_pid)
-                        st.session_state["active_profile_id"] = "default"
-                        _clear_data_cache()
-                        st.success("Profile deleted.")
-                        st.rerun()
-
-    st.divider()
-
-    st.markdown("#### Local Backup Export")
+    st.markdown("#### Local Backup Export (Your Workspace Only)")
     csv_bytes = export_transactions_csv_bytes()
     c1, c2 = st.columns(2)
     with c1:
         st.download_button(
             "Download Transactions CSV Backup",
             data=csv_bytes,
-            file_name=f"money_tracker_{active_pid}_{date.today().isoformat()}.csv",
+            file_name=f"money_tracker_{active_wid}_{date.today().isoformat()}.csv",
             mime="text/csv",
         )
     with c2:
@@ -538,21 +463,44 @@ def _render_security_and_backup() -> None:
             st.download_button(
                 "Download SQLite Database (.db)",
                 data=db_file.read_bytes(),
-                file_name=f"money_tracker_{active_pid}_{date.today().isoformat()}.db",
+                file_name=f"money_tracker_{active_wid}_{date.today().isoformat()}.db",
                 mime="application/octet-stream",
             )
 
     st.divider()
 
-    st.markdown("#### Danger Zone: Delete This Profile's Data")
-    st.warning("This permanently deletes all imported transactions, cash entries, import history, saved mappings, subscriptions, and receipts in the active profile.")
-    confirm_text = st.text_input("Type DELETE to confirm", key="confirm_wipe_input")
-    keep_pin_opt = st.checkbox("Keep this profile's PIN lock enabled", value=True, key="keep_pin_on_wipe")
-    if st.button("Confirm Delete All Data", type="secondary"):
+    st.markdown("#### Danger Zone: Wipe Data or Delete Account")
+    st.warning("This permanently deletes all transactions, cash entries, import history, mappings, subscriptions, and receipts in your workspace.")
+    confirm_text = st.text_input("Type DELETE to confirm wiping your data", key="confirm_wipe_input")
+    if st.button("Confirm Delete All My Data", type="secondary"):
         if confirm_text.strip() != "DELETE":
             st.error("Please type DELETE in all caps to confirm.")
         else:
-            delete_all_financial_data(keep_pin=keep_pin_opt)
+            delete_all_financial_data(keep_pin=True)
             _clear_data_cache()
-            st.success("All financial data in this profile has been deleted.")
+            st.success("All financial data in your workspace has been deleted.")
             st.rerun()
+
+    if active_wkind in ("private", "legacy"):
+        with st.expander("Delete My Private Account Permanently"):
+            st.warning("This removes your username, passcode, and all private financial data.")
+            del_pass = st.text_input("Enter your Passcode", type="password", key="del_ws_pass")
+            del_conf = st.text_input("Type DELETE to delete your account", key="del_ws_conf")
+            if st.button("Delete My Account", key="delete_my_ws_btn"):
+                if del_conf.strip() != "DELETE":
+                    st.error("Please type DELETE in all caps to confirm.")
+                else:
+                    try:
+                        delete_workspace(active_wid, del_pass)
+                        for k in (
+                            "active_workspace_id",
+                            "active_workspace_kind",
+                            "active_workspace_name",
+                            "active_workspace_user",
+                        ):
+                            st.session_state.pop(k, None)
+                        _clear_data_cache()
+                        st.success("Your private account has been deleted.")
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
